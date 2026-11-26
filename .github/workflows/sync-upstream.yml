@@ -2,7 +2,7 @@ name: Auto Sync Upstream
 
 on:
   schedule:
-    # 每天 08:12 UTC（北京时间 16:12，避开整点高峰）
+    # 每天 08:12 UTC
     - cron: '12 8 * * *'
   workflow_dispatch:
 
@@ -34,17 +34,18 @@ jobs:
             }
             const upstream = `${parent.owner.login}/${parent.name}`;
             const branch = parent.default_branch;
-            const runGit = require('child_process').execSync;
-            const opt = { stdio: 'inherit' };
+            const execSync = require('child_process').execSync;
+            const runGit = (cmd, o) => execSync(cmd, o || { stdio: 'inherit' });
             const quiet = { stdio: 'pipe' };
 
             runGit('git config user.name "github-actions[bot]"', quiet);
             runGit('git config user.email "41898282+github-actions[bot]@users.noreply.github.com"', quiet);
 
+            const base = runGit('git rev-parse HEAD', quiet).toString().trim();
             runGit(`git remote add upstream https://github.com/${upstream}.git`, quiet);
-            runGit(`git fetch upstream ${branch}`, opt);
+            runGit(`git fetch upstream ${branch}`, quiet);
 
-            const behind = runGit(`git rev-list --count HEAD..upstream/${branch}`).toString().trim();
+            const behind = runGit(`git rev-list --count HEAD..upstream/${branch}`, quiet).toString().trim();
             if (behind === '0') {
               console.log(`Upstream ${upstream} has no new commits. Nothing to do.`);
               return;
@@ -52,18 +53,40 @@ jobs:
             console.log(`Behind upstream by ${behind} commit(s), trying to sync...`);
 
             try {
-              runGit(`git merge upstream/${branch} --no-edit`, opt);
+              runGit(`git merge upstream/${branch} --no-edit`, quiet);
             } catch (e) {
               try { runGit('git merge --abort', quiet); } catch (_) {}
-              console.log(`SKIPPED: this fork has diverged from ${upstream}/${branch} and the merge conflicts.`);
-              console.log('Left untouched on purpose - no changes were pushed. Resolve manually if needed.');
-              return;
+              console.log('Merge conflicts detected, retrying with local-preferred strategy (-X ours)...');
+              try {
+                runGit(`git merge upstream/${branch} --no-edit -X ours`, quiet);
+              } catch (e2) {
+                try { runGit('git merge --abort', quiet); } catch (_) {}
+                console.log('SKIPPED: merge conflicts remain, left untouched on purpose.');
+                return;
+              }
+            }
+
+            // GITHUB_TOKEN 无权推送 .github/workflows 变更，保留 fork 自身的工作流文件
+            try {
+              runGit(`git checkout ${base} -- .github/workflows`, quiet);
+              const mine = runGit(`git ls-tree -r --name-only ${base} .github/workflows`, quiet).toString().split('\n').filter(Boolean);
+              const now = runGit('git ls-files .github/workflows', quiet).toString().split('\n').filter(Boolean);
+              const extra = now.filter(f => mine.indexOf(f) === -1);
+              if (extra.length > 0) {
+                runGit(`git rm -q -f ${extra.map(f => '"' + f + '"').join(' ')}`, quiet);
+              }
+              const dirty = runGit('git status --porcelain', quiet).toString().trim();
+              if (dirty.length > 0) {
+                runGit('git commit --amend --no-edit', quiet);
+              }
+            } catch (e3) {
+              console.log('Keep-own-workflows step skipped: ' + e3.message);
             }
 
             try {
-              runGit(`git push origin HEAD:${branch}`, opt);
-            } catch (e) {
-              console.log('SKIPPED: merge succeeded locally but push was rejected (branch protection or diverged remote).');
+              runGit(`git push origin HEAD:${branch}`, quiet);
+            } catch (e4) {
+              console.log('SKIPPED: push rejected. ' + (e4.stderr ? e4.stderr.toString() : e4.message));
               return;
             }
             console.log(`Done: synced ${behind} new commit(s) from ${upstream}.`);
